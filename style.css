@@ -366,6 +366,20 @@ body.menu-open .chat > *:not(.model), body.menu-open footer { display: none !imp
 .chat-box:hover { background: #ffffff0d; color: #fff; border-color: #464652; }
 .chat-box:active { background: #ffffff0d; color: #fff; transform: scale(.97); }
 
+.history-item { display: flex; align-items: center; gap: 8px; max-height: 26px; overflow: hidden; }
+.history-item .history-chat-preview { flex: 1; min-width: 0; transition: opacity .3s ease; }
+.history-item.show-delete .history-chat-preview { opacity: .55; }
+.history-delete {
+  flex: none; height: 22px; padding: 0 12px; border: 0; border-radius: 20px;
+  background: #ff453a24; color: #ff6b61; font: 600 .72rem var(--font-ui); cursor: pointer;
+  opacity: 0; transform: scale(.5) translateX(12px); pointer-events: none;
+  transition: opacity .25s ease, transform .4s var(--ease-spring);
+}
+.history-item.show-delete .history-delete { opacity: 1; transform: none; pointer-events: auto; }
+.history-delete:active { transform: scale(.92); }
+.history-item.removing { animation: history-remove .35s var(--ease) forwards; pointer-events: none; }
+@keyframes history-remove { to { opacity: 0; transform: translateX(-30px); max-height: 0; } }
+
 /* ---------- Accessibility & responsiveness ---------- */
 :where(button, a, .chat-box, [role="button"], input, textarea):focus-visible { outline: 2px solid hsl(var(--hue) 55% 60% / .8); outline-offset: 2px; }
 .modal-text:focus-visible { outline: none; }
