@@ -100,17 +100,22 @@ const KEY_DEFAULTS = { gemini: GEMINI_API_KEY, tavily: TAVILY_API_KEY, serper: S
 const hasKey = k => typeof k === "string" && !!k && !/^(WKLEJ|YOUR_|#+$)/.test(k);
 let storedKeys = readJSON(PROVIDER_KEYS_KEY, {});
 if (!storedKeys || typeof storedKeys !== "object") storedKeys = {};
+// keyFor: najpierw klucz zapisany w menu ADD KEY, potem stała z kodu. Wszystko czyta stąd.
 const keyFor = id => {
     if (hasKey(storedKeys[id])) return storedKeys[id];
     return hasKey(KEY_DEFAULTS[id]) ? KEY_DEFAULTS[id] : "";
 };
+const activeGeminiKey = () => keyFor("gemini");
+const activeTavilyKey = () => keyFor("tavily");
+const activeSerperKey = () => keyFor("serper");
+const activeMwmblKey = () => keyFor("mwmbl");
 const saveProviderKey = (id, key) => { storedKeys[id] = key; return writeJSON(PROVIDER_KEYS_KEY, storedKeys); };
 window.APP_CONFIG = {
-    get GEMINI_API_KEY() { return keyFor("gemini"); },
+    get GEMINI_API_KEY() { return activeGeminiKey(); },
     GEMINI_MODEL, GEMINI_ENDPOINT,
-    get TAVILY_API_KEY() { return keyFor("tavily"); },
-    get SERPER_API_KEY() { return keyFor("serper"); },
-    get MWMBL_API_KEY() { return keyFor("mwmbl"); }
+    get TAVILY_API_KEY() { return activeTavilyKey(); },
+    get SERPER_API_KEY() { return activeSerperKey(); },
+    get MWMBL_API_KEY() { return activeMwmblKey(); }
 };
 let customPrompt = store.get(PROMPT_KEY) ?? DEFAULT_PROMPT;
 let activeModel = null;
@@ -132,6 +137,7 @@ let startY = 0, startHeight = 0, grabOffset = 0, dragging = false, fromFullscree
 let turn = null;
 let lastImage = null;
 let imageModelIndex = 0;
+let autoStickUntil = 0;
 const el = (tag, props) => Object.assign(document.createElement(tag), props);
 const escapeHTML = s => s.replace(/[&<>"']/g, c => ESC[c]);
 const formatInline = s => {
@@ -143,14 +149,24 @@ const formatInline = s => {
         .replace(/^ /, '&nbsp;');
     return INLINE_RULES.reduce((t, [re, to]) => t.replace(re, to), text);
 };
-const post = (url, body, headers, timeout) => fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body), signal: timeout ? AbortSignal.timeout(timeout) : undefined });
 
-const activeGeminiKey = () => keyFor("gemini");
+/* ---- sygnały / przerywanie ---- */
+const joinSignals = (...list) => {
+    const signals = list.filter(Boolean);
+    if (signals.length < 2) return signals[0];
+    if (typeof AbortSignal.any === "function") return AbortSignal.any(signals);
+    const controller = new AbortController();
+    signals.forEach(s => { if (s.aborted) controller.abort(s.reason); else s.addEventListener("abort", () => controller.abort(s.reason), { once: true }); });
+    return controller.signal;
+};
+const wasStopped = () => !!turn?.abort?.signal.aborted;
+const post = (url, body, headers, timeout, signal) => fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body), signal: joinSignals(timeout ? AbortSignal.timeout(timeout) : null, signal) });
+
 const activeGeminiModel = () => activeModel || GEMINI_MODEL;
 const activeGeminiEndpoint = () => `https://generativelanguage.googleapis.com/v1beta/models/${activeGeminiModel()}:streamGenerateContent`;
-const geminiPost = (endpoint, body, query = "", timeout) => post(`${endpoint}?${query}key=${encodeURIComponent(activeGeminiKey())}`, body, undefined, timeout);
+const geminiPost = (endpoint, body, query = "", timeout) => post(`${endpoint}?${query}key=${encodeURIComponent(activeGeminiKey())}`, body, undefined, timeout, turn?.abort?.signal);
 const geminiError = (d, status) => d?.error?.message || `Gemini API error: ${status}`;
-const tavily = (endpoint, body) => api(post(`https://api.tavily.com/${endpoint}`, body, { Authorization: `Bearer ${keyFor("tavily")}` }, SEARCH_TIMEOUT), (d, s) => d?.detail?.error || d?.error || `Tavily error: ${s}`);
+const tavily = (endpoint, body) => api(post(`https://api.tavily.com/${endpoint}`, body, { Authorization: `Bearer ${activeTavilyKey()}` }, SEARCH_TIMEOUT), (d, s) => d?.detail?.error || d?.error || `Tavily error: ${s}`);
 const normalize = (title, url, content, published_date) => { const r = { title: title || "Untitled", url, content: (content || "").slice(0, SNIPPET_CHARS) }; if (published_date) r.published_date = published_date; return r; };
 const withTimeout = (promise, ms) => { let t; return Promise.race([promise, new Promise((_, rej) => { t = setTimeout(() => rej(new Error("Tool timed out.")), ms); })]).finally(() => clearTimeout(t)); };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -163,6 +179,57 @@ function copyText(text) {
     if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).catch(fallback); else fallback();
 }
 ["https://generativelanguage.googleapis.com", "https://api.tavily.com", "https://google.serper.dev"].forEach(href => { document.head.append(el("link", { rel: "preconnect", href, crossOrigin: "anonymous" })); });
+
+/* ====================== Media (IndexedDB) - załączniki i wygenerowane obrazy ====================== */
+const MEDIA_DB_NAME = "reason_media_db", MEDIA_STORE = "media";
+let mediaDbPromise = null;
+const mediaFallback = new Map();   // gdy IndexedDB jest niedostępne - trzymamy w pamięci sesji
+const mediaPending = new Map();    // zapisy w toku (żeby loadMedia poczekał)
+let chatUrls = [];                 // object URL-e bieżącej rozmowy (czyszczone przy przełączeniu)
+const newMediaId = () => "m_" + (crypto.randomUUID?.() || Date.now().toString(36) + Math.random().toString(36).slice(2));
+const trackedUrl = blob => { const url = URL.createObjectURL(blob); chatUrls.push(url); return url; };
+const revokeChatUrls = () => { chatUrls.forEach(u => URL.revokeObjectURL(u)); chatUrls = []; };
+const base64Blob = async (mime, data) => (await fetch(`data:${mime};base64,${data}`)).blob();
+const dataUrlBlob = async url => (await fetch(url)).blob();
+function openMediaDb() {
+    return mediaDbPromise ??= new Promise((resolve, reject) => {
+        try {
+            const request = indexedDB.open(MEDIA_DB_NAME, 1);
+            request.onupgradeneeded = () => { if (!request.result.objectStoreNames.contains(MEDIA_STORE)) request.result.createObjectStore(MEDIA_STORE); };
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+        } catch (error) { reject(error); }
+    }).catch(error => { mediaDbPromise = null; throw error; });
+}
+async function mediaTx(mode, run) {
+    const db = await openMediaDb();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(MEDIA_STORE, mode);
+        const request = run(tx.objectStore(MEDIA_STORE));
+        tx.oncomplete = () => resolve(request?.result);
+        tx.onerror = tx.onabort = () => reject(tx.error);
+    });
+}
+function storeMedia(id, blobOrPromise) {
+    const job = (async () => {
+        const blob = await blobOrPromise;
+        try { await mediaTx("readwrite", s => s.put(blob, id)); }
+        catch (error) { console.warn("Nie udało się zapisać załącznika w IndexedDB, trzymam w pamięci sesji.", error); mediaFallback.set(id, blob); }
+    })().finally(() => mediaPending.delete(id));
+    mediaPending.set(id, job);
+    return job;
+}
+async function loadMedia(id) {
+    try { await mediaPending.get(id); } catch { }
+    if (mediaFallback.has(id)) return mediaFallback.get(id);
+    try { return (await mediaTx("readonly", s => s.get(id))) || null; } catch { return null; }
+}
+async function deleteMedia(ids) {
+    ids.forEach(id => mediaFallback.delete(id));
+    if (!ids.length) return;
+    try { await mediaTx("readwrite", s => { ids.forEach(id => s.delete(id)); }); } catch (error) { console.warn("Nie udało się usunąć załączników.", error); }
+}
+
 function renderTable(match) {
     const rows = match.trim().split("\n").filter(r => !/\|?\s*:?-+:?\s*\|/.test(r));
     if (!rows.length) return match;
@@ -194,9 +261,26 @@ function SImarkdown(text) {
 }
 function loadMathJax() { if (window.MathJax?.typesetPromise) return Promise.resolve(); return mathJaxPromise ??= new Promise((resolve, reject) => { document.head.append(el("script", { src: MATHJAX_URL, defer: true, onload: resolve, onerror: () => { mathJaxPromise = null; reject(new Error("Failed to load MathJax.")); } })); }); }
 function typeset(node, text) { if (MATH_RE.test(text)) loadMathJax().then(() => MathJax.typesetPromise([node])).catch(e => console.error("MathJax error:", e)); }
-function addUserMessage(text, file, src) {
+
+/* media = { type, src } (świeży załącznik) albo { type, id } (wczytywany z IndexedDB) */
+function addUserMessage(text, media) {
     const message = el("div", { className: "user-message" });
-    if (file && src) { const isVideo = file.type.startsWith("video/"); const media = el(isVideo ? "video" : "img", { src, className: "user-media" }); if (isVideo) Object.assign(media, { muted: true, loop: true, autoplay: true, playsInline: true }); message.append(media); }
+    if (media) {
+        const isVideo = String(media.type).startsWith("video/");
+        const node = el(isVideo ? "video" : "img", { className: "user-media" });
+        if (isVideo) Object.assign(node, { muted: true, loop: true, autoplay: true, playsInline: true });
+        message.append(node);
+        if (media.src) node.src = media.src;
+        else {
+            node.style.cssText = "min-height:140px;background:#111214";
+            loadMedia(media.id).then(blob => {
+                if (!blob) { const missing = el("div", { textContent: "Załącznik niedostępny" }); missing.style.cssText = "margin:0 auto 8px;color:#7b7d89;font-size:.8rem"; node.replaceWith(missing); return; }
+                node.addEventListener(isVideo ? "loadeddata" : "load", () => { node.style.minHeight = ""; node.style.background = ""; if (Date.now() < autoStickUntil) scrollToBottom(false); }, { once: true });
+                node.addEventListener("error", () => { node.style.minHeight = ""; }, { once: true });
+                node.src = trackedUrl(blob);
+            });
+        }
+    }
     if (text) message.append(el("div", { textContent: text }));
     container.append(message);
     scrollToBottom(true);
@@ -215,19 +299,32 @@ function createLiveMessage(loading) {
         finish() { seal(); return all; }
     };
 }
-function createImageCard(aspect) { turn.shown = true; turn.loading.remove(); turn.live.split(); const card = el("div", { className: "message ai-image-card", innerHTML: '<div class="ai-image-wrap loading"><div class="ai-image-shimmer"></div></div>' }); if (IMAGE_ASPECTS.includes(aspect)) card.firstElementChild.style.aspectRatio = aspect.replace(":", " / "); container.append(card); scrollToBottom(true); return card; }
-function failImageCard(card, message) { card.className = "message"; card.innerHTML = SImarkdown(`**Nie udało się wygenerować obrazu:** ${message}`); }
-async function fillImageCard(card, { mimeType, data }, prompt) {
-    const stick = isNearBottom();
-    const blob = await (await fetch(`data:${mimeType};base64,${data}`)).blob();
-    const url = URL.createObjectURL(blob);
+
+/* ---- karty obrazów ---- */
+function makeImageCard(aspect) {
+    const card = el("div", { className: "message ai-image-card", innerHTML: '<div class="ai-image-wrap loading"><div class="ai-image-shimmer"></div></div>' });
+    if (IMAGE_ASPECTS.includes(aspect)) card.firstElementChild.style.aspectRatio = aspect.replace(":", " / ");
+    return card;
+}
+function createImageCard(aspect, t) { t.shown = true; t.loading.remove(); t.live.split(); const card = makeImageCard(aspect); container.append(card); scrollToBottom(true); return card; }
+function failImageCard(card, message, title = "Nie udało się wygenerować obrazu:") { card.className = "message"; card.innerHTML = SImarkdown(title ? `**${title}** ${message}` : message); }
+async function fillImageCard(card, blob, mimeType, prompt) {
+    const stick = isNearBottom() || Date.now() < autoStickUntil;
+    const url = trackedUrl(blob);
     const wrap = card.firstElementChild;
     const img = el("img", { className: "ai-image", alt: prompt || "", decoding: "async" });
-    const save = el("a", { className: "ai-image-btn", href: url, textContent: "Pobierz", download: `obraz-${Date.now()}.${mimeType.split("/")[1] || "png"}` });
-    img.onload = () => { wrap.classList.remove("loading"); wrap.style.aspectRatio = ""; wrap.querySelector(".ai-image-shimmer")?.remove(); if (stick) scrollToBottom(true); };
+    const save = el("a", { className: "ai-image-btn", href: url, textContent: "Pobierz", download: `obraz-${Date.now()}.${(mimeType || "image/png").split("/")[1] || "png"}` });
+    img.onload = () => { wrap.classList.remove("loading"); wrap.style.aspectRatio = ""; wrap.querySelector(".ai-image-shimmer")?.remove(); if (stick) scrollToBottom(!(Date.now() < autoStickUntil)); };
     img.onerror = () => failImageCard(card, "nie udało się wyświetlić obrazu.");
     img.src = url;
     wrap.append(img, save);
+}
+function restoreImageCard(entry) {
+    const card = makeImageCard();
+    container.append(card);
+    loadMedia(entry.id)
+        .then(blob => blob ? fillImageCard(card, blob, entry.mimeType || blob.type, entry.prompt) : failImageCard(card, "plik nie jest już dostępny.", "Obraz:"))
+        .catch(() => failImageCard(card, "plik nie jest już dostępny.", "Obraz:"));
 }
 function openLightbox(src) { const box = el("div", { className: "image-lightbox", innerHTML: `<img src="${src}" alt="">` }); box.addEventListener("click", () => box.remove()); document.body.append(box); }
 async function generateImage({ prompt, aspect_ratio, reference } = {}) {
@@ -254,6 +351,7 @@ async function generateImage({ prompt, aspect_ratio, reference } = {}) {
             return { mimeType: img.mimeType || img.mime_type || "image/png", data: img.data, model };
         } catch (error) {
             failure = error;
+            if (wasStopped()) break;
             if (error.status === 404) imageModelIndex = Math.min(i + 1, IMAGE_MODELS.length - 1);
             const retryable = [403, 404].includes(error.status) || RETRY_STATUS.has(error.status) || error.name === "TimeoutError";
             if (error.final || !retryable) break;
@@ -264,17 +362,23 @@ async function generateImage({ prompt, aspect_ratio, reference } = {}) {
 }
 async function generateImageTool(args = {}) {
     if (!IMAGE_GENERATION) return { error: "Image generation is disabled." };
-    if (turn.calls++ >= MAX_IMAGES_PER_TURN) return { error: "Too many images requested in one reply." };
-    const card = createImageCard(args.aspect_ratio);
+    const t = turn;
+    if (!t) return { error: "Request cancelled." };
+    if (t.calls++ >= MAX_IMAGES_PER_TURN) return { error: "Too many images requested in one reply." };
+    const card = createImageCard(args.aspect_ratio, t);
     try {
         const image = await timed("IMAGE GENERATION", () => generateImage(args));
         lastImage = { mimeType: image.mimeType, data: image.data };
-        turn.images.push(String(args.prompt).slice(0, 120));
-        await fillImageCard(card, image, args.prompt);
+        const blob = await base64Blob(image.mimeType, image.data);
+        const id = newMediaId();
+        storeMedia(id, blob);
+        t.imageIds.push({ id, prompt: String(args.prompt || "").slice(0, 300), mimeType: image.mimeType });
+        await fillImageCard(card, blob, image.mimeType, args.prompt);
         return { status: "ok", note: "The image is already displayed to the user." };
     } catch (error) {
-        const message = error.name === "TimeoutError" ? "Przekroczono czas generowania obrazu." : error.message;
-        failImageCard(card, message);
+        const stopped = t.abort.signal.aborted;
+        const message = stopped ? "Przerwano generowanie." : error.name === "TimeoutError" ? "Przekroczono czas generowania obrazu." : error.message;
+        failImageCard(card, message, stopped ? "" : undefined);
         return { error: message, note: "The error is already shown to the user. Do not repeat it; at most suggest a different prompt." };
     }
 }
@@ -321,6 +425,7 @@ async function readGeminiStream(body, onText) {
             if (missing) onText(missing);
             return { parts: full.parts || parts, calls: full.calls || calls, finishReason: full.finishReason || "STOP" };
         } catch (e) {
+            if (wasStopped()) throw e;
             console.error("[STREAM FIX] Fallback nieudany, zwracam to co jest.", e);
             return { parts, calls, finishReason: "STOP" };
         }
@@ -351,6 +456,7 @@ async function geminiRound(makeBody, onText, onReset) {
             if (result.finishReason === "STOP") return result;
             throw new Error(`Stream interrupted (finishReason: ${result.finishReason})`);
         } catch (error) {
+            if (wasStopped() || error.name === "AbortError") throw error;
             if (thinkingOn && error.status === 400 && /think/i.test(error.message)) { thinkingOn = false; continue; }
             const retryable = RETRY_STATUS.has(error.status) || !error.status || /interrupted|unexpectedly/.test(error.message);
             if (attempt < 2 && retryable) {
@@ -373,6 +479,7 @@ async function runGeminiWithWebTools(contents, now, onText, onReset) {
     const tools = [{ functionDeclarations: WEB_TOOLS[0].functionDeclarations.filter(f => (WEBPAGE_READER !== "false" || f.name !== "read_webpage") && (IMAGE_GENERATION || f.name !== "generate_image")) }];
 
     for (let round = 1; round <= MAX_TOOL_ROUNDS; round++) {
+        if (wasStopped()) return;
         const makeBody = () => ({ contents: history, systemInstruction, tools, generationConfig: { maxOutputTokens: 65536, temperature: 0.7, ...(thinkingOn ? { thinkingConfig: THINKING_CONFIG } : {}) }, toolConfig: { functionCallingConfig: { mode: round === MAX_TOOL_ROUNDS ? "NONE" : "AUTO" } } });
         const { parts, calls, finishReason } = await timed(`GEMINI ROUND #${round}`, () => geminiRound(makeBody, onText, onReset));
         if (finishReason === "MAX_TOKENS") { console.warn("Odpowiedź ucięta przez limit tokenów modelu."); return; }
@@ -382,23 +489,24 @@ async function runGeminiWithWebTools(contents, now, onText, onReset) {
         if (!calls.length) return;
         history.push({ role: "model", parts });
         const results = await Promise.all(calls.map(({ name, args }, i) => timed(`WEB TOOL: ${name} #${i + 1}`, async () => { try { const run = WEB_TOOL_HANDLERS[name]; if (!run) throw new Error(`Unknown function: ${name}`); return await withTimeout(run(args || {}), TOOL_TIMEOUTS[name] ?? TOOL_TIMEOUT); } catch (error) { return { error: error.message }; } })));
+        if (wasStopped()) return;
         history.push({ role: "user", parts: calls.map(({ name }, i) => ({ functionResponse: { name, response: { result: results[i] } } })) });
         if (calls.every(c => c.name === "generate_image") && results.every(r => !r.error)) return;
     }
 }
 async function searchTavily(query) {
-    if (!hasKey(keyFor("tavily"))) throw new Error("Tavily API key is missing.");
+    if (!hasKey(activeTavilyKey())) throw new Error("Tavily API key is missing.");
     const data = await tavily("search", { query, search_depth: TAVILY_DEPTH, max_results: SEARCH_RESULTS, topic: "general", include_answer: false, include_raw_content: false });
     return (data.results || []).map(r => normalize(r.title, r.url, r.content, r.published_date));
 }
 async function searchSerper(query) {
-    if (!hasKey(keyFor("serper"))) throw new Error("Serper API key is missing.");
-    const data = await api(post("https://google.serper.dev/search", { q: query, num: SEARCH_RESULTS }, { "X-API-KEY": keyFor("serper") }, SEARCH_TIMEOUT), (d, s) => d?.message || `Serper error: ${s}`);
+    if (!hasKey(activeSerperKey())) throw new Error("Serper API key is missing.");
+    const data = await api(post("https://google.serper.dev/search", { q: query, num: SEARCH_RESULTS }, { "X-API-KEY": activeSerperKey() }, SEARCH_TIMEOUT), (d, s) => d?.message || `Serper error: ${s}`);
     return (data.organic || []).map(r => normalize(r.title, r.link, r.snippet, r.date));
 }
 async function searchMwmbl(query) {
     const params = new URLSearchParams({ q: query });
-    if (keyFor("mwmbl")) params.set("api_key", keyFor("mwmbl"));
+    if (activeMwmblKey()) params.set("api_key", activeMwmblKey());
     const data = await api(fetch(`https://api.mwmbl.org/api/v2/search/?${params}`, { signal: AbortSignal.timeout(SEARCH_TIMEOUT) }), (_, s) => `Mwmbl error: ${s}`);
     return (Array.isArray(data) ? data : data.results || data.data || []).slice(0, SEARCH_RESULTS).map(r => normalize(r.title, r.url, r.description || r.content || r.snippet || r.text, r.published_date));
 }
@@ -424,7 +532,7 @@ function searchWeb(query) {
 }
 function publicUrl(url) { const u = new URL(url); if (u.protocol !== "https:" || u.username || u.password || u.hostname === "localhost" || u.hostname.endsWith(".localhost")) throw new Error("Only public HTTPS webpages are allowed."); return u; }
 async function readWebpageAPI(url) {
-    if (!hasKey(keyFor("tavily"))) throw new Error("Tavily API key is missing.");
+    if (!hasKey(activeTavilyKey())) throw new Error("Tavily API key is missing.");
     const data = await tavily("extract", { urls: publicUrl(url).href, extract_depth: "basic", format: "markdown", include_images: false });
     const result = data.results?.[0];
     if (!result?.raw_content) throw new Error(data.failed_results?.[0]?.error || "No readable webpage content was returned.");
@@ -488,27 +596,63 @@ function updateInput() {
     else { modal.classList.remove("expanded"); modal.style.height = hasPreview ? "158px" : "84.5px"; }
 }
 function resetComposer() { textMovedUp = false; normalInputHeight = undefined; input.value = ""; modal.classList.remove("fullscreen", "dragging", "written", "expanded"); Object.assign(modal.style, { top: "", bottom: "", height: "" }); input.style.height = "26px"; updateInput(); }
+
+/* ====================== Wysyłanie / przerywanie ====================== */
+function setGenerating(on) {
+    modal.classList.toggle("generating", on);
+    sendButton?.setAttribute("aria-label", on ? "Zatrzymaj generowanie" : "Wyślij");
+}
+function stopGeneration() {
+    if (!isGenerating || !turn || turn.abort.signal.aborted) return;
+    turn.abort.abort();
+}
+function commitReply(userTurn, reply) {
+    const t = turn, text = reply.trim(), images = t.imageIds.slice(), stopped = t.abort.signal.aborted;
+    const note = images.map(i => `[Wygenerowano obraz: ${i.prompt.slice(0, 120)}]`).join("\n") || (t.shown && !stopped ? "[Generowanie obrazu nie powiodło się]" : "");
+    if (!text && !images.length && !note) {
+        if (stopped) {
+            const msg = "*Generowanie przerwane.*";
+            addAIMessage(msg);
+            chatHistory.push({ role: "model", parts: [{ text: "[Generowanie przerwane przez użytkownika]" }] });
+            saveConversationMessage("model", msg);
+            return;
+        }
+        if (chatHistory.at(-1) === userTurn) chatHistory.pop();
+        addAIMessage("The model returned an empty response. Please try again.");
+        return;
+    }
+    chatHistory.push({ role: "model", parts: [{ text: [text, note].filter(Boolean).join("\n") }] });
+    saveConversationMessage("model", text || (images.length ? "" : note), images.length ? { images } : undefined);
+}
 async function sendMessage() {
     const text = input.value.trim();
     if (isGenerating || (!text && !selectedMedia)) return;
     if (!hasKey(activeGeminiKey())) return addAIMessage("**Brak klucza API.** Dodaj klucz Gemini przez ADD KEY.");
     isGenerating = true;
     console.time("TOTAL RESPONSE");
-    addUserMessage(text, selectedMedia, selectedMediaBase64);
-    saveConversationMessage("user", text || "[Attachments]");
+    const file = selectedMedia, fileData = selectedMediaBase64, fileType = selectedMediaType || selectedMedia?.type || "";
+    const hasFile = !!(file && fileData);
+    addUserMessage(text, hasFile ? { type: fileType, src: fileData } : null);
+    let mediaRef = null;
+    if (hasFile) {
+        mediaRef = { id: newMediaId(), type: fileType };
+        storeMedia(mediaRef.id, fileType.startsWith("image/") ? dataUrlBlob(fileData) : file);
+    }
+    saveConversationMessage("user", text, mediaRef ? { media: mediaRef } : undefined);
     const loading = el("div", { className: "ai-loading", innerHTML: LOADING_SVG });
     loading.style.color = "#8e8e93";
     container.append(loading);
     const parts = [];
     if (text) parts.push({ text });
-    if (selectedMedia && selectedMediaBase64) parts.push({ inlineData: { mimeType: selectedMediaType || selectedMedia.type, data: selectedMediaBase64.split(",")[1] } });
+    if (hasFile) parts.push({ inlineData: { mimeType: fileType, data: fileData.split(",")[1] } });
     const userTurn = { role: "user", parts };
     chatHistory.push(userTurn);
-    const media = selectedMediaBase64 && (selectedMediaType || selectedMedia?.type || "").startsWith("image/") ? { mimeType: selectedMediaType || selectedMedia.type, data: selectedMediaBase64.split(",")[1] } : null;
+    const media = hasFile && fileType.startsWith("image/") ? { mimeType: fileType, data: fileData.split(",")[1] } : null;
     clearMedia();
     resetComposer();
+    setGenerating(true);
     const live = createLiveMessage(loading);
-    turn = { loading, live, media, images: [], calls: 0, shown: false };
+    turn = { loading, live, media, imageIds: [], calls: 0, shown: false, abort: new AbortController() };
     try {
         let history = chatHistory.slice(-MAX_HISTORY);
         while (history.length && history[0].role !== "user") history.shift();
@@ -518,22 +662,21 @@ async function sendMessage() {
             const now = new Date().toLocaleString(undefined, { dateStyle: "full", timeStyle: "long" });
             await runGeminiWithWebTools(history, now, live.push, live.reset);
         }
-        const reply = live.finish();
-        const note = turn.images.map(p => `[Wygenerowano obraz: ${p}]`).join("\n") || (turn.shown ? "[Generowanie obrazu nie powiodło się]" : "");
-        if (!reply.trim() && !note) { if (chatHistory.at(-1) === userTurn) chatHistory.pop(); return addAIMessage("The model returned an empty response. Please try again."); }
-        const finalReply = [reply.trim(), note].filter(Boolean).join("\n");
-        chatHistory.push({ role: "model", parts: [{ text: finalReply }] });
-        saveConversationMessage("model", finalReply);
+        commitReply(userTurn, live.finish());
     } catch (error) {
-        live.finish();
-        if (chatHistory.at(-1) === userTurn) chatHistory.pop();
-        console.error("Gemini streaming error:", error);
-        addAIMessage(`**Connection error:** ${error.message}`);
+        const reply = live.finish();
+        if (turn.abort.signal.aborted) commitReply(userTurn, reply);
+        else {
+            if (chatHistory.at(-1) === userTurn) chatHistory.pop();
+            console.error("Gemini streaming error:", error);
+            addAIMessage(`**Connection error:** ${error.message}`);
+        }
     } finally {
         if (parts.some(p => p.inlineData)) userTurn.parts = [...parts.filter(p => !p.inlineData), { text: "[Użytkownik załączył plik multimedialny]" }];
         loading.remove();
         turn = null;
         isGenerating = false;
+        setGenerating(false);
         if (chatHistory.length > MAX_HISTORY * 2) chatHistory.splice(0, chatHistory.length - MAX_HISTORY);
         console.timeEnd("TOTAL RESPONSE");
     }
@@ -545,7 +688,8 @@ closePreview?.addEventListener("click", () => { previewModal.classList.remove("a
 input.addEventListener("input", updateInput);
 const finePointer = matchMedia("(pointer: fine)").matches;
 input.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && finePointer) { e.preventDefault(); sendMessage(); } });
-sendButton?.addEventListener("click", sendMessage);
+// Ten sam przycisk: wysyła, a w trakcie generowania zatrzymuje odpowiedź.
+sendButton?.addEventListener("click", () => { if (isGenerating) stopGeneration(); else sendMessage(); });
 fileButton?.addEventListener("click", () => imageInput.click());
 removeImage?.addEventListener("click", () => { clearMedia(); updateInput(); });
 imageInput?.addEventListener("change", async () => {
@@ -632,6 +776,10 @@ let savedChats = [];
 let activeChatId = null;   // null = pusty szkic (nie ma go na liście, dopóki nie padnie pierwsza wiadomość)
 let historyList = null;
 let armedItem = null;
+let historyQuery = "";
+let historySearchInput = null;
+
+const chatMediaIds = chat => (chat?.messages || []).flatMap(m => [m.media?.id, ...(m.images || []).map(i => i.id)]).filter(Boolean);
 
 function loadSavedChats() {
     const parsed = readJSON(CHAT_STORAGE_KEY, []);
@@ -644,16 +792,16 @@ function createNewChat() {
     savedChats.unshift(chat); activeChatId = chat.id;
     return chat;
 }
-function saveConversationMessage(role, text) {
+function saveConversationMessage(role, text, extra) {
     let chat = getActiveChat(); if (!chat) chat = createNewChat();
-    chat.messages.push({ role, text: String(text), createdAt: Date.now() });
+    chat.messages.push({ role, text: String(text ?? ""), createdAt: Date.now(), ...extra });
     chat.updatedAt = Date.now();
-    if (role === "user" && chat.title === NEW_CHAT_TITLE) chat.title = String(text).trim().slice(0, 40) || NEW_CHAT_TITLE;
+    if (role === "user" && chat.title === NEW_CHAT_TITLE) chat.title = String(text ?? "").trim().slice(0, 40) || (extra?.media ? "Załącznik" : NEW_CHAT_TITLE);
     persistSavedChats(); renderChatHistory();
 }
 function startDraftChat() {
     activeChatId = null; chatHistory.length = 0; lastImage = null;
-    container.replaceChildren();
+    container.replaceChildren(); revokeChatUrls();
     renderChatHistory();
 }
 function disarmDelete() { armedItem?.classList.remove("show-delete"); armedItem = null; }
@@ -664,6 +812,7 @@ function removeChat(id, item) {
     const finish = () => {
         if (finished) return; finished = true;
         armedItem = null;
+        deleteMedia(chatMediaIds(savedChats.find(c => c.id === id)));
         savedChats = savedChats.filter(c => c.id !== id);
         persistSavedChats();
         if (id === activeChatId) startDraftChat(); else renderChatHistory();
@@ -691,13 +840,128 @@ function attachHistoryItem(item, preview, del, chat) {
     });
     del.addEventListener("click", e => { e.stopPropagation(); removeChat(chat.id, item); });
 }
+
+/* ---- wyszukiwanie w historii (z tolerancją literówek) ---- */
+const normText = s => String(s || "").toLowerCase().replace(/ł/g, "l").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+const wordsOf = s => normText(s).split(/[^a-z0-9]+/).filter(Boolean);
+function editDistance(a, b, max) {   // Damerau-Levenshtein (OSA) z wczesnym wyjściem
+    if (Math.abs(a.length - b.length) > max) return max + 1;
+    let prev2 = null, prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= a.length; i++) {
+        const cur = [i]; let min = i;
+        for (let j = 1; j <= b.length; j++) {
+            const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+            let v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+            if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) v = Math.min(v, prev2[j - 2] + 1);
+            cur[j] = v; if (v < min) min = v;
+        }
+        if (min > max) return max + 1;
+        prev2 = prev; prev = cur;
+    }
+    return prev[b.length];
+}
+function tokenScore(q, w) {
+    if (w === q) return 1;
+    if (w.startsWith(q)) return .92;
+    if (q.length >= 3 && w.includes(q)) return .75;
+    const max = q.length <= 3 ? 0 : q.length <= 6 ? 1 : 2;
+    if (!max) return 0;
+    let best = max + 1;
+    for (let L = q.length - 1; L <= q.length + 1; L++) {   // pełne słowo lub jego początek (pisanie w toku)
+        if (L < 1) continue;
+        const d = editDistance(q, w.slice(0, L), max);
+        if (d < best) best = d;
+    }
+    return best <= max ? .8 - best * .15 : 0;
+}
+const searchIndex = new Map();
+function chatIndex(chat) {
+    const stamp = `${chat.updatedAt}:${chat.messages.length}:${chat.title}`;
+    const cached = searchIndex.get(chat.id);
+    if (cached?.stamp === stamp) return cached;
+    const body = new Set();
+    outer: for (const m of chat.messages) {
+        if (m.text === "[Attachments]") continue;
+        for (const w of wordsOf(m.text)) { if (w.length > 1) body.add(w); if (body.size >= 5000) break outer; }
+    }
+    const entry = { stamp, title: [...new Set(wordsOf(chat.title))], body };
+    searchIndex.set(chat.id, entry);
+    return entry;
+}
+function scoreChat(chat, tokens) {
+    const idx = chatIndex(chat);
+    let total = 0;
+    for (const q of tokens) {
+        let best = 0;
+        for (const w of idx.title) { const s = tokenScore(q, w) * 1.2; if (s > best) best = s; if (best >= 1.2) break; }
+        if (best < .85) {
+            let bodyBest = idx.body.has(q) ? 1 : 0;
+            if (!bodyBest) for (const w of idx.body) { const s = tokenScore(q, w); if (s > bodyBest) bodyBest = s; if (bodyBest >= .92) break; }
+            best = Math.max(best, bodyBest * .7);
+        }
+        if (!best) return 0;   // każde słowo zapytania musi coś znaleźć
+        total += best;
+    }
+    return total / tokens.length;
+}
+function searchChats(query) {
+    const tokens = wordsOf(query);
+    if (!tokens.length) return null;
+    return savedChats
+        .map(chat => ({ chat, score: scoreChat(chat, tokens) }))
+        .filter(r => r.score > 0)
+        .sort((a, b) => b.score - a.score || b.chat.updatedAt - a.chat.updatedAt)
+        .map(r => r.chat);
+}
+let historySearching = false;
+function ensureHistorySearch() {
+    if (historySearchInput) return historySearchInput;
+    const panel = $("chatHistory");
+    // Niewidoczne pole - służy tylko do wywołania systemowej klawiatury.
+    const field = el("input", { type: "text", autocomplete: "off", spellcheck: false, enterKeyHint: "search" });
+    field.setAttribute("autocapitalize", "off"); field.setAttribute("autocorrect", "off"); field.setAttribute("aria-label", "Szukaj w rozmowach");
+    field.style.cssText = "position:absolute;top:0;left:0;width:1px;height:1px;padding:0;border:0;opacity:0;font-size:16px;caret-color:transparent;pointer-events:none;z-index:-1";
+    let frame = 0;
+    field.addEventListener("input", () => { historyQuery = field.value; cancelAnimationFrame(frame); frame = requestAnimationFrame(renderChatHistory); });
+    field.addEventListener("keydown", e => {
+        if (e.key === "Enter") { e.preventDefault(); const first = searchChats(historyQuery)?.[0]; if (first) switchChat(first.id); else field.blur(); }
+        else if (e.key === "Escape") { e.stopPropagation(); closeHistorySearch(); }
+    });
+    panel.append(field);
+    historySearchInput = field;
+    return field;
+}
+function openHistorySearch() {   // pierwsze kliknięcie: klawiatura; kolejne: czyści i zaczyna od nowa
+    const field = ensureHistorySearch();
+    historySearching = true;
+    field.value = ""; historyQuery = "";
+    renderChatHistory();
+    field.focus({ preventScroll: true });
+}
+function closeHistorySearch() {
+    if (!historySearching) return;
+    historySearching = false;
+    if (historySearchInput) { historySearchInput.value = ""; historySearchInput.blur(); }
+    if (historyQuery) { historyQuery = ""; renderChatHistory(); }
+}
+function connectHistorySearch() {
+    const panel = $("chatHistory"); if (!panel) return;
+    const button = [...panel.querySelectorAll(".chat-box")].find(b => b.textContent.trim().toLowerCase() === "search");
+    if (!button) { console.warn("Nie znaleziono przycisku Search."); return; }
+    button.addEventListener("click", openHistorySearch);
+    new MutationObserver(() => { if (historySearching && !panel.classList.contains("active")) closeHistorySearch(); }).observe(panel, { attributes: true, attributeFilter: ["class"] });
+}
+
 function renderChatHistory() {
     const panel = $("chatHistory"); if (!panel) return;
     if (!historyList) historyList = panel.querySelector(".history");
     if (!historyList) { console.error("Nie znaleziono elementu .history w #chatHistory"); return; }
     armedItem = null;
     historyList.replaceChildren();
-    [...savedChats].sort((a, b) => b.updatedAt - a.updatedAt).forEach(chat => {
+    const found = searchChats(historyQuery);
+    const chats = found || [...savedChats].sort((a, b) => b.updatedAt - a.updatedAt);
+    if (found && !found.length) historyList.append(el("p", { className: "history-empty", textContent: "Brak wyników" }));
+    chats.forEach(chat => {
         const item = el("div", { className: "history-item" });
         const preview = el("p", { className: "history-chat-preview", textContent: "• " + (chat.title || NEW_CHAT_TITLE) });
         preview.style.cursor = "pointer"; preview.setAttribute("role", "button"); preview.tabIndex = 0;
@@ -708,11 +972,29 @@ function renderChatHistory() {
         historyList.append(item);
     });
 }
+function renderStoredMessage(message) {
+    if (message.role === "model") {
+        if (message.text?.trim()) addAIMessage(message.text);
+        (message.images || []).forEach(restoreImageCard);
+    } else {
+        addUserMessage(message.text === "[Attachments]" ? "" : message.text, message.media ? { type: message.media.type, id: message.media.id } : null);
+    }
+}
+function storedHistoryTurn(message) {
+    if (message.role === "model") {
+        const text = [message.text?.trim(), ...(message.images || []).map(i => `[Wygenerowano obraz: ${String(i.prompt || "").slice(0, 120)}]`)].filter(Boolean).join("\n");
+        return { role: "model", parts: [{ text: text || "[…]" }] };
+    }
+    const text = message.text && message.text !== "[Attachments]" ? message.text : "";
+    return { role: "user", parts: [{ text: [text, message.media ? "[Użytkownik załączył plik multimedialny]" : ""].filter(Boolean).join("\n") || "[…]" }] };
+}
 function renderActiveChat() {
     const chat = getActiveChat(); if (!chat) return;
-    container.replaceChildren(); chatHistory.length = 0; lastImage = null;
-    chat.messages.forEach(message => { const role = message.role === "model" ? "model" : "user"; if (role === "user") addUserMessage(message.text); else addAIMessage(message.text); chatHistory.push({ role, parts: [{ text: message.text }] }); });
+    container.replaceChildren(); revokeChatUrls(); chatHistory.length = 0; lastImage = null;
+    autoStickUntil = Date.now() + 3000;
+    chat.messages.forEach(message => { renderStoredMessage(message); chatHistory.push(storedHistoryTurn(message)); });
     renderChatHistory();
+    requestAnimationFrame(() => scrollToBottom(false));
 }
 function switchChat(chatId) {
     if (isGenerating) return;
@@ -734,7 +1016,7 @@ function initializeChatHistory() {
 }
 
 /* ====================== Kopia ZIP ====================== */
-const ZIP_DB_NAME = "texablemonk_backup_db", ZIP_STORE_NAME = "handles", ZIP_HANDLE_KEY = "main_backup";
+const ZIP_DB_NAME = "backup_db", ZIP_STORE_NAME = "handles", ZIP_HANDLE_KEY = "main_backup";
 let zipFileHandle = null, zipSaveTimer = null, zipSaving = false, zipSaveAgain = false;
 async function loadJSZip() { if (window.JSZip) return window.JSZip; return new Promise((resolve, reject) => { const script = document.createElement("script"); script.src = "https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"; script.onload = () => resolve(window.JSZip); script.onerror = () => reject(new Error("Nie udało się załadować biblioteki JSZip.")); document.head.appendChild(script); }); }
 function openZipDatabase() { return new Promise((resolve, reject) => { const request = indexedDB.open(ZIP_DB_NAME, 1); request.onupgradeneeded = () => { const db = request.result; if (!db.objectStoreNames.contains(ZIP_STORE_NAME)) db.createObjectStore(ZIP_STORE_NAME); }; request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); }); }
@@ -775,6 +1057,7 @@ async function syncZipBackup() {
 async function restoreZipHandle() { try { zipFileHandle = await loadZipHandle(); if (!zipFileHandle) return; const allowed = await checkZipPermission(zipFileHandle); if (allowed) scheduleZipSave(); else console.log("ZIP Sync: kliknij Sync, aby ponownie zezwolić na zapis."); } catch (error) { console.warn("Nie udało się przywrócić pliku ZIP:", error); } }
 function connectZipSyncButton() { const candidates = document.querySelectorAll("#chatHistory button, #chatHistory [role='button'], #chatHistory .chat-box, .chat-box button, .chat-box [role='button'], button"); const syncButton = [...candidates].find(element => element.textContent.trim().toLowerCase() === "sync"); if (!syncButton) { console.warn("ZIP Sync: nie znaleziono przycisku Sync."); return; } if (syncButton.dataset.zipSyncConnected === "true") return; syncButton.dataset.zipSyncConnected = "true"; syncButton.addEventListener("click", syncZipBackup); }
 initializeChatHistory();
+connectHistorySearch();
 connectZipSyncButton();
 restoreZipHandle();
 
