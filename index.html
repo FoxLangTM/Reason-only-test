@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>
+            Reason
+        </title>
+        <link rel="stylesheet" href="style.css">
+        <link rel="preconnect" href="https://fonts.googleapis.com">
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link href="https://fonts.googleapis.com/css2?family=Comfortaa:wght@300..700&family=Lexend:wght@100..900&family=Sulphur+Point:wght@300;400;700&display=swap" rel="stylesheet">
+        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/7.3.1/css/all.min.css" integrity="..." crossorigin="anonymous" referrerpolicy="no-referrer" />
+        <script src="https://cdn.jsdelivr.net/gh/FoxLangTM/Boostie-scroll-engine/boostie.min.js" defer></script>
+    </head>
+    <body>
+        <div class="lights">
+        </div>
+        <div class="chat">
+            <p class="model">
+                &lt; Nel 3.5 Flash-lite &gt;
+            </p>
+            <div class="chat-fade-top">
+            </div>
+            <div class="chat-fade-bottom">
+            </div>
+            <div class="messages-container" id="messagesContainer">
+            </div>
+            <footer>
+                <div class="modal" id="modal">
+                    <div class="line" id="dragLine">
+                    </div>
+                    <div class="modal-voice">
+                    </div>
+                    <div class="modal-file" id="fileButton">
+                    <input type="file" id="imageInput" accept="image/*,video/*" hidden>
+                    </div>
+                    <div class="modal-send">
+                    </div>
+                    <div class="image-preview" id="imagePreview">
+                    <img id="imagePreviewImage" alt="Podgląd zdjęcia"><video id="imagePreviewVideo" muted loop playsinline></video><button id="removeImage" type="button">×</button>
+                    </div>
+                    <textarea id="chatInput" class="modal-text" placeholder="Chatuj..." rows="1"></textarea>
+                </div>
+            </footer>
+            </div>
+        </div>
+        <div id="codePreviewModal" class="code-preview-modal">
+            <button id="closeCodePreview" class="code-preview-close" title="Zamknij">✕</button>
+                <iframe id="codePreviewFrame" class="code-preview-frame" sandbox="allow-scripts">
+                </iframe>
+            </div>
+        
+<div class="model-menu" id="modelMenu">
+    <div class="models" id="modelPanel">
+
+        <!-- SELECT -->
+        <section class="model-view active" data-view="select">
+            <div class="model-view-header">
+                <span>SELECT MODEL</span>
+                <button class="model-back" type="button" hidden>←</button>
+            </div>
+
+            <div class="model-search" id="modelSearch">
+                <input
+                    id="modelSearchInput"
+                    type="search"
+                    placeholder="Search models..."
+                    autocomplete="off"
+                >
+            </div>
+
+            <div class="model-list" id="modelList"></div>
+        </section>
+
+        <!-- ADD KEY -->
+        <section class="model-view" data-view="keys">
+            <div class="model-view-header">
+                <span>API KEYS</span>
+                <button class="model-back" type="button" hidden>←</button>
+            </div>
+
+            <div class="model-list" id="providerList"></div>
+
+            <form class="provider-key-form" id="providerKeyForm" hidden>
+                <p id="providerKeyTitle">ADD API KEY</p>
+                <input
+                    id="providerKeyInput"
+                    type="password"
+                    placeholder="Paste API key"
+                    autocomplete="off"
+                    required
+                >
+                <button type="submit" class="provider-save">
+                    SAVE <i class="fa-solid fa-check"></i>
+                </button>
+                <p class="provider-key-status" id="providerKeyStatus"></p>
+            </form>
+        </section>
+
+        <!-- OTHER -->
+        <section class="model-view" data-view="other">
+            <div class="model-view-header">
+                <span>OTHER</span>
+            </div>
+
+            <div class="other-content">
+                <label for="systemPrompt">SYSTEM PROMPT</label>
+                <textarea
+                    id="systemPrompt"
+                    placeholder="Write your own system prompt..."
+                    spellcheck="false"
+                ></textarea>
+
+                <div class="other-actions">
+                    <button type="button" id="resetPrompt">DEFAULT</button>
+                    <button type="button" id="savePrompt">SAVE</button>
+                </div>
+                <p id="promptStatus"></p>
+            </div>
+        </section>
+
+        <button class="model-lupe" id="modelSearchButton"
+            type="button" aria-label="Search models">
+            <i class="fa-solid fa-magnifying-glass"></i>
+        </button>
+    </div>
+
+    <div class="model-choose">
+        <div class="model-slider"></div>
+        <button class="model-button" data-open-view="other">OTHER</button>
+        <button class="model-button active" data-open-view="select">SELECT</button>
+        <button class="model-button" data-open-view="keys">ADD KEY</button>
+    </div>
+</div>
+     <div class="separator-down"></div>
+   <div class="chat-history" id="chatHistory">
+     <div class="separator-top"></div>
+     <div class="history-gradient"></div>
+     <div class="history"><p>• chat preview</p><p>• chat preview</p><p>• chat preview</p><p>• chat preview</p><p>• chat preview</p><p>• chat preview</p></div>
+   <div class="history-backdrop" id="historyBackdrop"></div>
+     <div class="history-edge" id="historyEdge"></div>
+     <div class="chats-history">
+         <div class="chat-box">New Chat</div>
+         <div class="chat-box">Sync</div>
+         <div class="chat-box">Gallery</div>
+         <div class="chat-box">Search    </div></div>
+<script src="script.js"></script>
+</body>
+</html>
