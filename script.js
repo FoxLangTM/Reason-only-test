@@ -29,6 +29,7 @@ const HEDGE_MS = 1200;
 const TOOL_TIMEOUT = 9000;
 const TOOL_TIMEOUTS = { generate_image: IMAGE_TIMEOUT + 5000 };
 const SEARCH_CACHE_TTL = 300000;
+const LONG_PRESS_MS = 500;
 const THINKING_CONFIG = { thinkingLevel: "minimal" };
 const RETRY_STATUS = new Set([429, 500, 502, 503, 504]);
 const DEFAULT_PROMPT = "No matter what, your name is Nel";
@@ -60,6 +61,60 @@ const WORKER_URL = URL.createObjectURL(new Blob([String.raw`self.onmessage = ({ 
   }
 };`], { type: "application/javascript" }));
 window.MathJax = { loader: { load: ["[tex]/mhchem"] }, tex: { inlineMath: [["$", "$"], ["\\(", "\\)"]], displayMath: [["$$", "$$"], ["\\[", "\\]"]], packages: { "[+]": ["ams", "mhchem"] } } };
+
+/* ====================== Bezpieczna pamięć (localStorage z fallbackiem) ====================== */
+const store = (() => {
+    const mem = new Map();
+    let ls = null, ok = false;
+    try {
+        ls = window.localStorage;
+        const probe = "__probe_" + Date.now();
+        ls.setItem(probe, "1");
+        ok = ls.getItem(probe) === "1";
+        ls.removeItem(probe);
+    } catch { ok = false; ls = null; }
+    if (!ok) console.warn("Pamięć przeglądarki niedostępna - dane tylko w pamięci sesji.");
+    else { try { navigator.storage?.persist?.(); } catch { } }
+    return {
+        get persistent() { return ok; },
+        get(key) {
+            if (ok) { try { return ls.getItem(key); } catch { ok = false; } }
+            return mem.has(key) ? mem.get(key) : null;
+        },
+        set(key, value) {
+            mem.set(key, value);
+            if (!ok) return false;
+            try { ls.setItem(key, value); return true; } catch { ok = false; return false; }
+        },
+        remove(key) { mem.delete(key); if (ok) { try { ls.removeItem(key); } catch { } } }
+    };
+})();
+const readJSON = (key, fallback) => { try { const v = store.get(key); return v ? JSON.parse(v) : fallback; } catch { return fallback; } };
+const writeJSON = (key, value) => store.set(key, JSON.stringify(value));
+
+/* ====================== Klucze API (jedno źródło prawdy) ====================== */
+const PROVIDER_KEYS_KEY = "reason_provider_keys_v1";
+const CONFIG_KEY = "reason_model_config_v1";
+const PROMPT_KEY = "reason_system_prompt_v1";
+const KEY_DEFAULTS = { gemini: GEMINI_API_KEY, tavily: TAVILY_API_KEY, serper: SERPER_API_KEY, mwmbl: MWMBL_API_KEY };
+const hasKey = k => typeof k === "string" && !!k && !/^(WKLEJ|YOUR_|#+$)/.test(k);
+let storedKeys = readJSON(PROVIDER_KEYS_KEY, {});
+if (!storedKeys || typeof storedKeys !== "object") storedKeys = {};
+const keyFor = id => {
+    if (hasKey(storedKeys[id])) return storedKeys[id];
+    return hasKey(KEY_DEFAULTS[id]) ? KEY_DEFAULTS[id] : "";
+};
+const saveProviderKey = (id, key) => { storedKeys[id] = key; return writeJSON(PROVIDER_KEYS_KEY, storedKeys); };
+window.APP_CONFIG = {
+    get GEMINI_API_KEY() { return keyFor("gemini"); },
+    GEMINI_MODEL, GEMINI_ENDPOINT,
+    get TAVILY_API_KEY() { return keyFor("tavily"); },
+    get SERPER_API_KEY() { return keyFor("serper"); },
+    get MWMBL_API_KEY() { return keyFor("mwmbl"); }
+};
+let customPrompt = store.get(PROMPT_KEY) ?? DEFAULT_PROMPT;
+let activeModel = null;
+
 const $ = id => document.getElementById(id);
 const input = $("chatInput"), modal = $("modal"), container = $("messagesContainer"), dragLine = $("dragLine");
 const fileButton = $("fileButton"), imageInput = $("imageInput"), removeImage = $("removeImage"), imagePreview = $("imagePreview");
@@ -90,22 +145,15 @@ const formatInline = s => {
 };
 const post = (url, body, headers, timeout) => fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body), signal: timeout ? AbortSignal.timeout(timeout) : undefined });
 
-const activeGeminiKey = () => {
-    if (typeof window !== "undefined" && window.APP_CONFIG) {
-        const k = window.APP_CONFIG.GEMINI_API_KEY;
-        if (k && !/^#+$/.test(k)) return k;
-    }
-    return GEMINI_API_KEY;
-};
-const activeGeminiModel = () => (typeof window !== "undefined" && window.__activeGeminiModel) || GEMINI_MODEL;
+const activeGeminiKey = () => keyFor("gemini");
+const activeGeminiModel = () => activeModel || GEMINI_MODEL;
 const activeGeminiEndpoint = () => `https://generativelanguage.googleapis.com/v1beta/models/${activeGeminiModel()}:streamGenerateContent`;
 const geminiPost = (endpoint, body, query = "", timeout) => post(`${endpoint}?${query}key=${encodeURIComponent(activeGeminiKey())}`, body, undefined, timeout);
 const geminiError = (d, status) => d?.error?.message || `Gemini API error: ${status}`;
-const tavily = (endpoint, body) => api(post(`https://api.tavily.com/${endpoint}`, body, { Authorization: `Bearer ${TAVILY_API_KEY}` }, SEARCH_TIMEOUT), (d, s) => d?.detail?.error || d?.error || `Tavily error: ${s}`);
+const tavily = (endpoint, body) => api(post(`https://api.tavily.com/${endpoint}`, body, { Authorization: `Bearer ${keyFor("tavily")}` }, SEARCH_TIMEOUT), (d, s) => d?.detail?.error || d?.error || `Tavily error: ${s}`);
 const normalize = (title, url, content, published_date) => { const r = { title: title || "Untitled", url, content: (content || "").slice(0, SNIPPET_CHARS) }; if (published_date) r.published_date = published_date; return r; };
 const withTimeout = (promise, ms) => { let t; return Promise.race([promise, new Promise((_, rej) => { t = setTimeout(() => rej(new Error("Tool timed out.")), ms); })]).finally(() => clearTimeout(t)); };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const hasKey = k => !!k && !/^(WKLEJ|YOUR_|#+$)/.test(k);
 const isNearBottom = () => container.scrollHeight - container.scrollTop - container.clientHeight < 140;
 const scrollToBottom = smooth => container.scrollTo({ top: container.scrollHeight, behavior: smooth ? "smooth" : "auto" });
 async function api(request, errorMessage) { const response = await request, data = await response.json(); if (!response.ok) throw new Error(errorMessage(data, response.status)); return data; }
@@ -129,21 +177,18 @@ function SImarkdown(text) {
     const protect = block => m => `§§MATH${maths.push([m, block]) - 1}§§`;
     const html = escapeHTML(text).replace(/```(?:[a-z]+)?\n?([\s\S]*?)```/g, (_, code) => { codes.push(`<div class="code-block-wrapper"><pre class="code-block"><code>${code}</code></pre><div class="code-actions"><button class="code-btn copy-btn">Kopiuj</button><button class="code-btn run-btn">Run</button></div></div>`); return "§§§"; }).replace(/\$\$([\s\S]*?)\$\$/g, protect(true)).replace(/\\\[([\s\S]*?)\\\]/g, protect(true)).replace(/\$([^$\n]+?)\$/g, protect(false)).replace(/\\\(([\s\S]*?)\\\)/g, protect(false)).replace(/((?:\|[^\n]+\|\n?)+)/g, renderTable);
     for (const line of html.split(/\r?\n/)) {
-    const t = line.trim();
-    let m;
-    if (!t) close();
-    else if (/^&gt;!.*!&lt;$/.test(t)) { close(); out += formatInline(t); }
-    else if (t === "§§§" || line.startsWith('<div class="table-wrapper"')) { close(); out += line; }
-    else if (/^(---|\*{3})$/.test(t)) { close(); out += '<hr class="chat-hr">'; }
-    else if ((m = t.match(/^(#{1,4})\s+(.*)/))) { close(); const n = m[1].length; out += `<h${n} class="h${n}-title">${formatInline(m[2])}</h${n}>`; }
-    else if (t.startsWith("&gt; ")) { close(); out += `<blockquote class="quote-block">${formatInline(t.replace(/^&gt;\s+/, ""))}</blockquote>`; }
-    else if ((m = line.match(/^\s*[-*]\s+/))) { list("ul", ` class="chat-list" style="list-style-type: '⚬ ';"`, ((line.length - line.trimStart().length) >> 1) + 1); const content = formatInline(line.slice(m[0].length)).replace(/^\[([xX ])\] /, (_, c) => `<input type="checkbox"${c === " " ? "" : " checked"} disabled>`); out += `<li>${content}</li>`; }
-    else if ((m = line.match(/^\s*(\d+|\*)\.\s+/))) { list("ol", ' class="chat-list-numbered"', ((line.length - line.trimStart().length) >> 1) + 1); out += `<li${m[1] !== "*" ? `value = "${m[1]}"` : ""}>${formatInline(line.slice(m[0].length))}</li>`; }
-else { 
-    close();
-    const content = line.trim() === "" ? "" : line; 
-    if (content) out += `<p>${formatInline(content)}</p>`; 
-}}
+        const t = line.trim();
+        let m;
+        if (!t) close();
+        else if (/^&gt;!.*!&lt;$/.test(t)) { close(); out += formatInline(t); }
+        else if (t === "§§§" || line.startsWith('<div class="table-wrapper"')) { close(); out += line; }
+        else if (/^(---|\*{3})$/.test(t)) { close(); out += '<hr class="chat-hr">'; }
+        else if ((m = t.match(/^(#{1,4})\s+(.*)/))) { close(); const n = m[1].length; out += `<h${n} class="h${n}-title">${formatInline(m[2])}</h${n}>`; }
+        else if (t.startsWith("&gt; ")) { close(); out += `<blockquote class="quote-block">${formatInline(t.replace(/^&gt;\s+/, ""))}</blockquote>`; }
+        else if ((m = line.match(/^\s*[-*]\s+/))) { list("ul", ` class="chat-list" style="list-style-type: '⚬ ';"`, ((line.length - line.trimStart().length) >> 1) + 1); const content = formatInline(line.slice(m[0].length)).replace(/^\[([xX ])\] /, (_, c) => `<input type="checkbox"${c === " " ? "" : " checked"} disabled>`); out += `<li>${content}</li>`; }
+        else if ((m = line.match(/^\s*(\d+|\*)\.\s+/))) { list("ol", ' class="chat-list-numbered"', ((line.length - line.trimStart().length) >> 1) + 1); out += `<li${m[1] !== "*" ? `value = "${m[1]}"` : ""}>${formatInline(line.slice(m[0].length))}</li>`; }
+        else { close(); if (line.trim()) out += `<p>${formatInline(line)}</p>`; }
+    }
     close();
     return out.replace(/§§§/g, () => codes.shift() ?? "§§§").replace(/§§MATH(\d+)§§/g, (_, i) => { const [m, block] = maths[i]; return block ? `<div class="math-block">${m}</div>` : `<span class="math-inline">${m}</span>`; });
 }
@@ -304,7 +349,6 @@ async function geminiRound(makeBody, onText, onReset) {
         try {
             const result = await readGeminiStream(makeBody(), onText);
             if (result.finishReason === "STOP") return result;
-            // Nie-STOP: traktuj jak urwanie -- retry od zera
             throw new Error(`Stream interrupted (finishReason: ${result.finishReason})`);
         } catch (error) {
             if (thinkingOn && error.status === 400 && /think/i.test(error.message)) { thinkingOn = false; continue; }
@@ -321,8 +365,6 @@ async function geminiRound(makeBody, onText, onReset) {
 
 async function runGeminiWithWebTools(contents, now, onText, onReset) {
     const history = [...contents];
-    let customPrompt = "";
-    if (window.ReasonModels?.getSystemPrompt) customPrompt = window.ReasonModels.getSystemPrompt();
     let baseInstruction = SYSTEM_INSTRUCTION;
     if (customPrompt && customPrompt.trim() && customPrompt !== SYSTEM_INSTRUCTION) {
         baseInstruction = `${customPrompt}\n\n${SYSTEM_INSTRUCTION}`;
@@ -333,7 +375,6 @@ async function runGeminiWithWebTools(contents, now, onText, onReset) {
     for (let round = 1; round <= MAX_TOOL_ROUNDS; round++) {
         const makeBody = () => ({ contents: history, systemInstruction, tools, generationConfig: { maxOutputTokens: 65536, temperature: 0.7, ...(thinkingOn ? { thinkingConfig: THINKING_CONFIG } : {}) }, toolConfig: { functionCallingConfig: { mode: round === MAX_TOOL_ROUNDS ? "NONE" : "AUTO" } } });
         const { parts, calls, finishReason } = await timed(`GEMINI ROUND #${round}`, () => geminiRound(makeBody, onText, onReset));
-        // Jeśli model skończył na MAX_TOKENS, to i tak ucięte -- zgłoś jasno
         if (finishReason === "MAX_TOKENS") { console.warn("Odpowiedź ucięta przez limit tokenów modelu."); return; }
         if (finishReason === "SAFETY" || finishReason === "RECITATION" || finishReason === "BLOCKLIST" || finishReason === "PROHIBITED_CONTENT") {
             throw new Error(`Model przerwał generowanie: ${finishReason}`);
@@ -346,18 +387,18 @@ async function runGeminiWithWebTools(contents, now, onText, onReset) {
     }
 }
 async function searchTavily(query) {
-    if (!hasKey(TAVILY_API_KEY)) throw new Error("Tavily API key is missing.");
+    if (!hasKey(keyFor("tavily"))) throw new Error("Tavily API key is missing.");
     const data = await tavily("search", { query, search_depth: TAVILY_DEPTH, max_results: SEARCH_RESULTS, topic: "general", include_answer: false, include_raw_content: false });
     return (data.results || []).map(r => normalize(r.title, r.url, r.content, r.published_date));
 }
 async function searchSerper(query) {
-    if (!hasKey(SERPER_API_KEY)) throw new Error("Serper API key is missing.");
-    const data = await api(post("https://google.serper.dev/search", { q: query, num: SEARCH_RESULTS }, { "X-API-KEY": SERPER_API_KEY }, SEARCH_TIMEOUT), (d, s) => d?.message || `Serper error: ${s}`);
+    if (!hasKey(keyFor("serper"))) throw new Error("Serper API key is missing.");
+    const data = await api(post("https://google.serper.dev/search", { q: query, num: SEARCH_RESULTS }, { "X-API-KEY": keyFor("serper") }, SEARCH_TIMEOUT), (d, s) => d?.message || `Serper error: ${s}`);
     return (data.organic || []).map(r => normalize(r.title, r.link, r.snippet, r.date));
 }
 async function searchMwmbl(query) {
     const params = new URLSearchParams({ q: query });
-    if (MWMBL_API_KEY) params.set("api_key", MWMBL_API_KEY);
+    if (keyFor("mwmbl")) params.set("api_key", keyFor("mwmbl"));
     const data = await api(fetch(`https://api.mwmbl.org/api/v2/search/?${params}`, { signal: AbortSignal.timeout(SEARCH_TIMEOUT) }), (_, s) => `Mwmbl error: ${s}`);
     return (Array.isArray(data) ? data : data.results || data.data || []).slice(0, SEARCH_RESULTS).map(r => normalize(r.title, r.url, r.description || r.content || r.snippet || r.text, r.published_date));
 }
@@ -383,7 +424,7 @@ function searchWeb(query) {
 }
 function publicUrl(url) { const u = new URL(url); if (u.protocol !== "https:" || u.username || u.password || u.hostname === "localhost" || u.hostname.endsWith(".localhost")) throw new Error("Only public HTTPS webpages are allowed."); return u; }
 async function readWebpageAPI(url) {
-    if (!hasKey(TAVILY_API_KEY)) throw new Error("Tavily API key is missing.");
+    if (!hasKey(keyFor("tavily"))) throw new Error("Tavily API key is missing.");
     const data = await tavily("extract", { urls: publicUrl(url).href, extract_depth: "basic", format: "markdown", include_images: false });
     const result = data.results?.[0];
     if (!result?.raw_content) throw new Error(data.failed_results?.[0]?.error || "No readable webpage content was returned.");
@@ -450,7 +491,7 @@ function resetComposer() { textMovedUp = false; normalInputHeight = undefined; i
 async function sendMessage() {
     const text = input.value.trim();
     if (isGenerating || (!text && !selectedMedia)) return;
-    if (!hasKey(activeGeminiKey())) return addAIMessage("**Brak klucza API.** Wklej klucz Gemini w `CONFIG.GEMINI_API_KEY` lub przez ADD KEY.");
+    if (!hasKey(activeGeminiKey())) return addAIMessage("**Brak klucza API.** Dodaj klucz Gemini przez ADD KEY.");
     isGenerating = true;
     console.time("TOTAL RESPONSE");
     addUserMessage(text, selectedMedia, selectedMediaBase64);
@@ -567,7 +608,7 @@ document.addEventListener("DOMContentLoaded", () => {
         return !target.closest(".model, .model-menu, footer, .modal, button, input, textarea, a, .user-message, .message");
     }
     function open() { opened = true; panel.classList.remove("dragging"); panel.style.transform = ""; panel.style.transition = ""; backdrop.style.opacity = ""; panel.classList.add("active"); backdrop.classList.add("active"); document.body.classList.add("history-open"); }
-    function close() { opened = false; panel.classList.remove("dragging", "active"); panel.style.transform = ""; panel.style.transition = ""; backdrop.classList.remove("active"); backdrop.style.opacity = ""; document.body.classList.remove("history-open"); }
+    function close() { opened = false; panel.classList.remove("dragging", "active"); panel.style.transform = ""; panel.style.transition = ""; backdrop.classList.remove("active"); backdrop.style.opacity = ""; document.body.classList.remove("history-open"); disarmDelete(); }
     function down(e) { if (!isBackground(e.target)) return; if (e.pointerType === "mouse" && e.button !== 0) return; startX = e.clientX; currentX = 0; pointerId = e.pointerId; dragging = true; gestureStarted = false; }
     function move(e) {
         if (!dragging || e.pointerId !== pointerId) return;
@@ -583,47 +624,116 @@ document.addEventListener("DOMContentLoaded", () => {
     document.addEventListener("keydown", e => { if (e.key === "Escape" && opened) close(); });
     window.openHistory = open; window.closeHistory = close; window.toggleHistory = () => opened ? close() : open();
 });
+
+/* ====================== Historia czatów ====================== */
 const CHAT_STORAGE_KEY = "chat_saved_conversations_v1";
+const NEW_CHAT_TITLE = "Nowa rozmowa";
 let savedChats = [];
-let activeChatId = null;
+let activeChatId = null;   // null = pusty szkic (nie ma go na liście, dopóki nie padnie pierwsza wiadomość)
 let historyList = null;
+let armedItem = null;
+
 function loadSavedChats() {
-    try { const data = localStorage.getItem(CHAT_STORAGE_KEY); const parsed = data ? JSON.parse(data) : []; savedChats = Array.isArray(parsed) ? parsed.filter(chat => chat && typeof chat.id === "string" && Array.isArray(chat.messages)) : []; }
-    catch (error) { savedChats = []; console.error("Chat history load failed:", error.name, error.message); }
+    const parsed = readJSON(CHAT_STORAGE_KEY, []);
+    savedChats = Array.isArray(parsed) ? parsed.filter(chat => chat && typeof chat.id === "string" && Array.isArray(chat.messages) && chat.messages.length) : [];
 }
-function persistSavedChats() { try { localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(savedChats)); scheduleZipSave(); } catch (error) { console.error("Chat history save failed:", error.name, error.message); } }
+function persistSavedChats() { writeJSON(CHAT_STORAGE_KEY, savedChats); scheduleZipSave(); }
 function getActiveChat() { return savedChats.find(chat => chat.id === activeChatId) || null; }
-function createNewChat() { const chat = { id: crypto.randomUUID?.() || "chat_" + Date.now(), title: "Nowa rozmowa", createdAt: Date.now(), updatedAt: Date.now(), messages: [] }; savedChats.unshift(chat); activeChatId = chat.id; chatHistory.length = 0; persistSavedChats(); renderChatHistory(); return chat; }
-function saveConversationMessage(role, text) { let chat = getActiveChat(); if (!chat) chat = createNewChat(); chat.messages.push({ role, text: String(text), createdAt: Date.now() }); chat.updatedAt = Date.now(); if (role === "user" && chat.title === "Nowa rozmowa") chat.title = String(text).trim().slice(0, 40) || "Nowa rozmowa"; persistSavedChats(); renderChatHistory(); }
+function createNewChat() {
+    const chat = { id: crypto.randomUUID?.() || "chat_" + Date.now(), title: NEW_CHAT_TITLE, createdAt: Date.now(), updatedAt: Date.now(), messages: [] };
+    savedChats.unshift(chat); activeChatId = chat.id;
+    return chat;
+}
+function saveConversationMessage(role, text) {
+    let chat = getActiveChat(); if (!chat) chat = createNewChat();
+    chat.messages.push({ role, text: String(text), createdAt: Date.now() });
+    chat.updatedAt = Date.now();
+    if (role === "user" && chat.title === NEW_CHAT_TITLE) chat.title = String(text).trim().slice(0, 40) || NEW_CHAT_TITLE;
+    persistSavedChats(); renderChatHistory();
+}
+function startDraftChat() {
+    activeChatId = null; chatHistory.length = 0; lastImage = null;
+    container.replaceChildren();
+    renderChatHistory();
+}
+function disarmDelete() { armedItem?.classList.remove("show-delete"); armedItem = null; }
+function armDelete(item) { if (armedItem && armedItem !== item) disarmDelete(); item.classList.add("show-delete"); armedItem = item; }
+function removeChat(id, item) {
+    if (isGenerating && id === activeChatId) return;
+    let finished = false;
+    const finish = () => {
+        if (finished) return; finished = true;
+        armedItem = null;
+        savedChats = savedChats.filter(c => c.id !== id);
+        persistSavedChats();
+        if (id === activeChatId) startDraftChat(); else renderChatHistory();
+    };
+    item.classList.add("removing");
+    item.addEventListener("animationend", finish, { once: true });
+    setTimeout(finish, 450);
+}
+function attachHistoryItem(item, preview, del, chat) {
+    let timer = null, sx = 0, sy = 0, longPressed = false;
+    const cancel = () => { clearTimeout(timer); timer = null; };
+    preview.addEventListener("pointerdown", e => {
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        sx = e.clientX; sy = e.clientY; longPressed = false; cancel();
+        timer = setTimeout(() => { timer = null; longPressed = true; armDelete(item); try { navigator.vibrate?.(15); } catch { } }, LONG_PRESS_MS);
+    });
+    preview.addEventListener("pointermove", e => { if (timer && Math.hypot(e.clientX - sx, e.clientY - sy) > 8) cancel(); });
+    ["pointerup", "pointercancel", "pointerleave"].forEach(t => preview.addEventListener(t, cancel));
+    preview.addEventListener("contextmenu", e => e.preventDefault());
+    const open = () => { if (longPressed) { longPressed = false; return; } if (armedItem) disarmDelete(); switchChat(chat.id); };
+    preview.addEventListener("click", open);
+    preview.addEventListener("keydown", e => {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); }
+        else if (e.key === "Delete") { e.preventDefault(); armDelete(item); del.focus(); }
+    });
+    del.addEventListener("click", e => { e.stopPropagation(); removeChat(chat.id, item); });
+}
 function renderChatHistory() {
     const panel = $("chatHistory"); if (!panel) return;
     if (!historyList) historyList = panel.querySelector(".history");
     if (!historyList) { console.error("Nie znaleziono elementu .history w #chatHistory"); return; }
+    armedItem = null;
     historyList.replaceChildren();
     [...savedChats].sort((a, b) => b.updatedAt - a.updatedAt).forEach(chat => {
-        const preview = el("p", { className: "history-chat-preview", textContent: "• " + (chat.title || "New conversation") });
+        const item = el("div", { className: "history-item" });
+        const preview = el("p", { className: "history-chat-preview", textContent: "• " + (chat.title || NEW_CHAT_TITLE) });
         preview.style.cursor = "pointer"; preview.setAttribute("role", "button"); preview.tabIndex = 0;
-        const openChat = () => switchChat(chat.id);
-        preview.addEventListener("click", openChat);
-        preview.addEventListener("keydown", event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openChat(); } });
         if (chat.id === activeChatId) preview.classList.add("selected");
-        historyList.append(preview);
+        const del = el("button", { className: "history-delete", type: "button", textContent: "Usuń" });
+        item.append(preview, del);
+        attachHistoryItem(item, preview, del, chat);
+        historyList.append(item);
     });
 }
 function renderActiveChat() {
     const chat = getActiveChat(); if (!chat) return;
-    container.replaceChildren(); chatHistory.length = 0;
+    container.replaceChildren(); chatHistory.length = 0; lastImage = null;
     chat.messages.forEach(message => { const role = message.role === "model" ? "model" : "user"; if (role === "user") addUserMessage(message.text); else addAIMessage(message.text); chatHistory.push({ role, parts: [{ text: message.text }] }); });
     renderChatHistory();
 }
-function switchChat(chatId) { if (isGenerating) return; const chat = savedChats.find(item => item.id === chatId); if (!chat) return; activeChatId = chat.id; renderActiveChat(); window.closeHistory?.(); }
+function switchChat(chatId) {
+    if (isGenerating) return;
+    if (chatId === activeChatId) { window.closeHistory?.(); return; }   // już otwarty - tylko zamknij panel
+    const chat = savedChats.find(item => item.id === chatId); if (!chat) return;
+    activeChatId = chat.id; renderActiveChat(); window.closeHistory?.();
+}
 function initializeChatHistory() {
     loadSavedChats();
-    if (savedChats.length) { savedChats.sort((a, b) => b.updatedAt - a.updatedAt); activeChatId = savedChats[0].id; } else { createNewChat(); }
-    renderActiveChat();
+    if (savedChats.length) { savedChats.sort((a, b) => b.updatedAt - a.updatedAt); activeChatId = savedChats[0].id; renderActiveChat(); }
+    else startDraftChat();
     const newChatButton = [...document.querySelectorAll("#chatHistory .chat-box")].find(button => button.textContent.trim().toLowerCase() === "new chat");
-    if (newChatButton) newChatButton.onclick = () => { if (isGenerating) return; createNewChat(); container.replaceChildren(); chatHistory.length = 0; renderChatHistory(); window.closeHistory?.(); };
+    if (newChatButton) newChatButton.onclick = () => {
+        if (isGenerating) return;
+        if (activeChatId) startDraftChat();   // jeśli już jesteśmy w pustym szkicu, nic nie tworzymy
+        window.closeHistory?.();
+    };
+    document.addEventListener("pointerdown", e => { if (armedItem && !armedItem.contains(e.target)) disarmDelete(); }, true);
 }
+
+/* ====================== Kopia ZIP ====================== */
 const ZIP_DB_NAME = "texablemonk_backup_db", ZIP_STORE_NAME = "handles", ZIP_HANDLE_KEY = "main_backup";
 let zipFileHandle = null, zipSaveTimer = null, zipSaving = false, zipSaveAgain = false;
 async function loadJSZip() { if (window.JSZip) return window.JSZip; return new Promise((resolve, reject) => { const script = document.createElement("script"); script.src = "https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"; script.onload = () => resolve(window.JSZip); script.onerror = () => reject(new Error("Nie udało się załadować biblioteki JSZip.")); document.head.appendChild(script); }); }
@@ -668,70 +778,22 @@ initializeChatHistory();
 connectZipSyncButton();
 restoreZipHandle();
 
-const APP_CONFIG = {
-    GEMINI_API_KEY: GEMINI_API_KEY,
-    GEMINI_MODEL: GEMINI_MODEL,
-    GEMINI_ENDPOINT: GEMINI_ENDPOINT,
-    TAVILY_API_KEY: TAVILY_API_KEY,
-    SERPER_API_KEY: SERPER_API_KEY,
-    MWMBL_API_KEY: MWMBL_API_KEY
-};
-window.APP_CONFIG = APP_CONFIG;
-
 document.addEventListener("modelselectionchange", event => {
     const { model } = event.detail || {};
     if (!model) return;
-    window.__activeGeminiModel = model;
+    activeModel = model;
 });
 
+/* ====================== Menu modeli / klucze ====================== */
 (() => {
     "use strict";
     const GEMINI_LIST_URL = "https://generativelanguage.googleapis.com/v1beta/models";
-    const CONFIG_KEY = "reason_model_config_v1";
-    const PROMPT_KEY = "reason_system_prompt_v1";
-    const PROVIDER_KEYS_KEY = "reason_provider_keys_v1";
-
-    // Pamięć podręczna dla kluczy i promptów (działa nawet gdy localStorage jest zablokowany)
-    const MEMORY_KEYS = window.__memoryApiKeys = window.__memoryApiKeys || {};
-    window.__customPrompt = window.__customPrompt || DEFAULT_PROMPT;
-
-    function getStoredKeys() {
-        let keys = {};
-        try {
-            const data = localStorage.getItem(PROVIDER_KEYS_KEY);
-            if (data) keys = JSON.parse(data);
-        } catch { }
-        return { ...keys, ...MEMORY_KEYS };
-    }
-
-    function setStoredKey(providerId, key) {
-        MEMORY_KEYS[providerId] = key; // Zapis do pamięci (zawsze działa)
-        try {
-            const keys = getStoredKeys();
-            localStorage.setItem(PROVIDER_KEYS_KEY, JSON.stringify(keys));
-            return true;
-        } catch (e) {
-            console.warn("localStorage zablokowany, klucz zapisano tylko w pamięci.");
-            return false;
-        }
-    }
-
-    function getGeminiKey() {
-        const keys = getStoredKeys();
-        const k = keys.gemini;
-        if (k && !/^#+$/.test(k)) return k;
-        const c = APP_CONFIG.GEMINI_API_KEY;
-        return c && !/^#+$/.test(c) ? c : "";
-    }
 
     async function fetchGeminiModels(apiKey) {
         if (!apiKey) return [];
         try {
             const res = await fetch(`${GEMINI_LIST_URL}?key=${encodeURIComponent(apiKey)}`, { signal: AbortSignal.timeout(8000) });
-            if (!res.ok) {
-                console.warn("Gemini API response not ok:", res.status);
-                return [];
-            }
+            if (!res.ok) { console.warn("Gemini API response not ok:", res.status); return []; }
             const data = await res.json();
             return (data.models || [])
                 .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes("generateContent"))
@@ -753,7 +815,7 @@ document.addEventListener("modelselectionchange", event => {
             searchBox = $("#modelSearch"), searchInput = $("#modelSearchInput"), searchButton = $("#modelSearchButton"),
             promptInput = $("#systemPrompt"), promptStatus = $("#promptStatus"),
             resetPromptButton = $("#resetPrompt"), savePromptButton = $("#savePrompt");
-        
+
         if (!modelList || !providerList || !keyForm || !keyInput || !keyTitle || !keyStatus || !searchBox || !searchInput || !searchButton || !promptInput || !promptStatus) return;
 
         const providers = [
@@ -765,21 +827,16 @@ document.addEventListener("modelselectionchange", event => {
             { id: "mwmbl", name: "Mwmbl", category: "SEARCH" }
         ];
 
-        // Wczytujemy stan z pamięci globalnej, aby przetrwał odświeżenie / ponowne otwarcie
-        let availableModels = window.__availableModels || [];
-        let config = window.__modelConfig || { provider: "gemini", model: GEMINI_MODEL };
+        let availableModels = [];
+        let config = { provider: "gemini", model: GEMINI_MODEL };
         let currentView = "select", currentProvider = null, searchActive = false;
         let expandedProviders = new Set(["gemini"]);
 
-        try {
-            const saved = JSON.parse(localStorage.getItem(CONFIG_KEY) || "null");
-            if (saved && typeof saved === "object") config = { ...config, ...saved };
-        } catch { }
-        window.__modelConfig = config;
+        const saved = readJSON(CONFIG_KEY, null);
+        if (saved && typeof saved === "object") config = { ...config, ...saved };
 
         function saveConfig() {
-            window.__modelConfig = config;
-            try { localStorage.setItem(CONFIG_KEY, JSON.stringify(config)); } catch { }
+            writeJSON(CONFIG_KEY, config);
             document.dispatchEvent(new CustomEvent("modelselectionchange", { detail: { ...config } }));
             const selected = availableModels.find(m => m.id === config.model && m.provider === config.provider);
             const display = $(".model");
@@ -809,48 +866,27 @@ document.addEventListener("modelselectionchange", event => {
         function renderModels(query = "") {
             modelList.replaceChildren();
             const q = query.trim().toLowerCase();
-
             providers.forEach(provider => {
                 const providerModels = availableModels.filter(m => m.provider === provider.id);
-                
-                // Ukryj dostawcę, jeśli nie ma on żadnych modeli (np. OpenAI bez klucza)
-                if (!providerModels.length) return; 
-
+                if (!providerModels.length) return;
                 const matchesSearch = providerModels.some(m => [m.name, m.id, m.category || ""].join(" ").toLowerCase().includes(q));
                 if (q && !matchesSearch && !provider.name.toLowerCase().includes(q)) return;
-
                 const isExpanded = q || expandedProviders.has(provider.id);
-                const headerBtn = createEntry(
-                    provider.name,
-                    `${providerModels.length} models`,
-                    () => {
-                        if (q) return;
-                        if (expandedProviders.has(provider.id)) expandedProviders.delete(provider.id);
-                        else expandedProviders.add(provider.id);
-                        renderModels(q);
-                    },
-                    isExpanded ? "chevron-down" : "chevron-right",
-                    "provider-header"
-                );
-                modelList.appendChild(headerBtn);
-
+                modelList.appendChild(createEntry(
+                    provider.name, `${providerModels.length} models`,
+                    () => { if (q) return; if (expandedProviders.has(provider.id)) expandedProviders.delete(provider.id); else expandedProviders.add(provider.id); renderModels(q); },
+                    isExpanded ? "chevron-down" : "chevron-right", "provider-header"
+                ));
                 if (isExpanded) {
                     const filtered = q ? providerModels.filter(m => [m.name, m.id, m.category || ""].join(" ").toLowerCase().includes(q)) : providerModels;
                     filtered.forEach(model => {
                         const selected = config.provider === model.provider && config.model === model.id;
-                        const btn = createEntry(
-                            model.name,
-                            selected ? "Selected" : "",
-                            () => selectModel(model),
-                            selected ? "check" : "circle",
-                            "model-item"
-                        );
+                        const btn = createEntry(model.name, selected ? "Selected" : "", () => selectModel(model), selected ? "check" : "circle", "model-item");
                         if (selected) btn.classList.add("selected");
                         modelList.appendChild(btn);
                     });
                 }
             });
-
             if (!modelList.hasChildNodes()) {
                 const empty = document.createElement("div");
                 empty.className = "model-group-title";
@@ -878,9 +914,7 @@ document.addEventListener("modelselectionchange", event => {
                 title.textContent = cat;
                 providerList.appendChild(title);
                 providers.filter(p => p.category === cat).forEach(p => {
-                    const keys = getStoredKeys();
-                    const hasMemKey = p.id === "gemini" && APP_CONFIG.GEMINI_API_KEY;
-                    const status = (keys[p.id] || hasMemKey) ? "Configured" : "";
+                    const status = hasKey(keyFor(p.id)) ? "Configured" : "";
                     providerList.appendChild(createEntry(p.name, status, () => openKeyForm(p)));
                 });
             });
@@ -889,11 +923,8 @@ document.addEventListener("modelselectionchange", event => {
         function openKeyForm(provider) {
             currentProvider = provider;
             keyTitle.textContent = `ADD ${provider.name.toUpperCase()} KEY`;
-            const keys = getStoredKeys();
-            let existingKey = keys[provider.id];
-            if (!existingKey && provider.id === "gemini") existingKey = APP_CONFIG.GEMINI_API_KEY;
-            
-            keyInput.value = existingKey || "";
+            const existingKey = keyFor(provider.id);
+            keyInput.value = existingKey;
             keyStatus.textContent = existingKey ? "Current key is set." : "";
             keyForm.hidden = false;
             keyInput.focus();
@@ -905,33 +936,18 @@ document.addEventListener("modelselectionchange", event => {
             if (!currentProvider) return;
             const apiKey = keyInput.value.trim();
             if (!apiKey) return;
-            
             keyStatus.textContent = "Saving...";
-            
-            // 1. Aktualizacja APP_CONFIG (używane przez czat)
-            if (currentProvider.id === "gemini") APP_CONFIG.GEMINI_API_KEY = apiKey;
-            else if (currentProvider.id === "tavily") APP_CONFIG.TAVILY_API_KEY = apiKey;
-            else if (currentProvider.id === "serper") APP_CONFIG.SERPER_API_KEY = apiKey;
-            else if (currentProvider.id === "mwmbl") APP_CONFIG.MWMBL_API_KEY = apiKey;
+            const persisted = saveProviderKey(currentProvider.id, apiKey);
+            const where = persisted ? "saved" : "set for this session only (browser storage unavailable)";
 
-            // 2. Zapis w pamięci + próba localStorage
-            const storageSaved = setStoredKey(currentProvider.id, apiKey);
-
-            // 3. Próba pobrania modeli
             if (currentProvider.id === "gemini") {
-                keyStatus.textContent = storageSaved ? "Key saved. Fetching models..." : "Key set in memory. Fetching models...";
+                keyStatus.textContent = `Key ${where}. Fetching models...`;
                 try {
                     const models = await fetchGeminiModels(apiKey);
-                    if (models.length > 0) {
-                        keyStatus.textContent = storageSaved ? "Key saved & verified." : "Key set (in memory) & verified.";
-                    } else {
-                        keyStatus.textContent = "Key saved. (Could not fetch models)";
-                    }
-                } catch (e) {
-                    keyStatus.textContent = "Key saved. (Verification failed)";
-                }
+                    keyStatus.textContent = models.length ? `Key ${where} & verified.` : `Key ${where}. (Could not fetch models)`;
+                } catch { keyStatus.textContent = `Key ${where}. (Verification failed)`; }
             } else {
-                keyStatus.textContent = storageSaved ? "API key saved." : "API key set in memory (storage blocked).";
+                keyStatus.textContent = `API key ${where}.`;
             }
 
             keyInput.value = "";
@@ -977,46 +993,34 @@ document.addEventListener("modelselectionchange", event => {
         menu.querySelectorAll("[data-open-view]").forEach(btn => btn.addEventListener("click", () => setView(btn.dataset.openView)));
         menu.querySelectorAll(".model-back").forEach(btn => btn.addEventListener("click", () => { if (searchActive) { closeSearch(); return; } setView("select"); }));
 
-        try { 
-            promptInput.value = window.__customPrompt || localStorage.getItem(PROMPT_KEY) || DEFAULT_PROMPT; 
-        } catch { 
-            promptInput.value = window.__customPrompt || DEFAULT_PROMPT; 
-        }
-        
-        if (resetPromptButton) resetPromptButton.addEventListener("click", () => { 
-            promptInput.value = DEFAULT_PROMPT; 
-            window.__customPrompt = DEFAULT_PROMPT;
-            try { localStorage.setItem(PROMPT_KEY, DEFAULT_PROMPT); } catch {} 
-            promptStatus.textContent = "Default prompt restored."; 
+        promptInput.value = customPrompt;
+        if (resetPromptButton) resetPromptButton.addEventListener("click", () => {
+            promptInput.value = DEFAULT_PROMPT;
+            customPrompt = DEFAULT_PROMPT;
+            store.set(PROMPT_KEY, DEFAULT_PROMPT);
+            promptStatus.textContent = "Default prompt restored.";
         });
-        
-        if (savePromptButton) savePromptButton.addEventListener("click", () => { 
-            window.__customPrompt = promptInput.value;
-            try { localStorage.setItem(PROMPT_KEY, promptInput.value); } catch {} 
-            promptStatus.textContent = "Prompt saved."; 
+        if (savePromptButton) savePromptButton.addEventListener("click", () => {
+            customPrompt = promptInput.value;
+            const ok = store.set(PROMPT_KEY, customPrompt);
+            promptStatus.textContent = ok ? "Prompt saved." : "Prompt set for this session only.";
         });
 
         async function loadRemoteModels() {
-            const geminiKey = getGeminiKey();
+            const geminiKey = keyFor("gemini");
             if (geminiKey) {
                 const list = await fetchGeminiModels(geminiKey);
-                if (list.length > 0) {
-                    availableModels = list;
-                    window.__availableModels = availableModels;
-                } else if (availableModels.length === 0) {
-                    // Fallback jeśli zapytanie zawiodło (np. blokada sieci w podglądzie), a nie mamy jeszcze żadnych modeli
-                    availableModels = [
-                        { id: GEMINI_MODEL, name: GEMINI_MODEL.replace(/-/g, ' '), provider: "gemini", category: "AI" }
-                    ];
-                    window.__availableModels = availableModels;
+                if (list.length > 0) availableModels = list;
+                else if (availableModels.length === 0) {
+                    const id = config.provider === "gemini" && config.model ? config.model : GEMINI_MODEL;
+                    availableModels = [{ id, name: id.replace(/-/g, " "), provider: "gemini", category: "AI" }];
                 }
             } else {
                 availableModels = [];
-                window.__availableModels = availableModels;
             }
-            
+
             if (availableModels.length && !availableModels.some(m => m.id === config.model && m.provider === config.provider)) {
-                const first = availableModels[0];
+                const first = availableModels.find(m => m.category !== "IMAGE") || availableModels[0];
                 config.provider = first.provider;
                 config.model = first.id;
             }
@@ -1027,10 +1031,7 @@ document.addEventListener("modelselectionchange", event => {
 
         window.ReasonModels = {
             getSelection: () => ({ ...config }),
-            getSystemPrompt: () => { 
-                if (window.__customPrompt) return window.__customPrompt;
-                try { return localStorage.getItem(PROMPT_KEY) ?? DEFAULT_PROMPT; } catch { return DEFAULT_PROMPT; } 
-            },
+            getSystemPrompt: () => customPrompt,
             refresh: loadRemoteModels,
             select: selectModel
         };
